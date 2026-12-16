@@ -68,12 +68,17 @@ export class Windows {
     w.webContents.send("typewriter:init", init);
   }
 
-  async showTypewriter(init: TypewriterInit): Promise<void> {
+  async showTypewriter(init: TypewriterInit, showInactive = false): Promise<void> {
     const w = this.ensureTypewriter();
     await loaded(w);
-    app.focus({ steal: true });
-    w.show();
-    w.focus();
+    if (showInactive) {
+      // Display the model alongside another window. The first click takes focus.
+      w.showInactive();
+    } else {
+      app.focus({ steal: true });
+      w.show();
+      w.focus();
+    }
     this.typewriterOpen = true;
     w.webContents.send("typewriter:show", init);
   }

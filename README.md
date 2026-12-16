@@ -6,7 +6,11 @@
 
 支持 Mac 和 Windows，免费下载：**https://typewriter.tomcc.workers.dev**
 
+[下载 v0.2.0 和校验文件](https://github.com/TomCC-9986/desk-typewriter/releases/tag/v0.2.0) · macOS 12 及以上或 Windows 10 / 11 x64。退出旧版再安装。
+
 ![桌面打字机](download/assets/hero.webp)
+
+重做了浅凹键帽、漆面、金属字篮和双色带。右键拖动旋转，按住 ⌘ 或 Ctrl 滚动缩放。
 
 ## 能做什么
 
@@ -33,7 +37,11 @@
 # 桌面应用
 cd app && npm install
 npm start               # 开发运行
+# 打包前设置自己的中转服务地址，构建对应平台的蓝牙组件。
+export DESK_SERVER="https://your-relay.example"
+npm run build:ble-mac
 npm run dist:mac        # 打 Mac 安装包
+npm run build:ble-win
 npm run dist:win        # 打 Windows 安装包
 
 # 中转服务（想远程送纸条才需要）

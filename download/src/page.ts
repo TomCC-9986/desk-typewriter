@@ -1,4 +1,4 @@
-import { BUILDS, DATE, VERSION } from "./releases";
+import { BUILDS, DATE, MODEL_URL, PAPER_URL, VERSION, downloadUrl } from "./releases";
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 /** both languages side by side; CSS shows the one matching <html lang> */
@@ -12,7 +12,7 @@ export function page(sizes: number[]): string {
   const builds = BUILDS.map((b, i) => ({ ...b, size: sizes[i] ?? 0, icon: b.id === "win" ? WIN : APPLE, short: b.label.replace("Mac · ", "") }));
   /** dropdown of the three builds; the matching one is marked by script */
   const menu = (id: string) => `<div class="dd" id="${id}"><div class="dd-list" role="menu">${builds.map((b) =>
-    `<a role="menuitem" data-id="${b.id}" href="/dl/${b.id}"><span class="i">${b.icon}</span><span class="tx"><b>${b.id === "win" ? "Windows" : T(esc("Mac · " + b.short), esc(b.labelEn))}</b><small>${T(esc(b.detail), esc(b.detailEn))}</small></span><span class="sz">${mb(b.size)}</span></a>`).join("")}</div></div>`;
+    `<a role="menuitem" data-id="${b.id}" href="${downloadUrl(b.id)}"><span class="i">${b.icon}</span><span class="tx"><b>${b.id === "win" ? "Windows" : T(esc("Mac · " + b.short), esc(b.labelEn))}</b><small>${T(esc(b.detail), esc(b.detailEn))}</small></span><span class="sz">${mb(b.size)}</span></a>`).join("")}</div></div>`;
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -22,11 +22,12 @@ export function page(sizes: number[]): string {
 <meta name="description" content="一台放在桌面上的老式打字机。敲一张纸条寄出去，它会从朋友屏幕的顶上一行一行打印下来。Mac 与 Windows 免费下载。" />
 <meta property="og:title" content="桌面打字机" />
 <meta property="og:description" content="把想说的话，打在朋友的桌面上。" />
-<meta property="og:image" content="/assets/hero.webp" />
+<meta property="og:image" content="/assets/hero.webp?v=${VERSION}" />
 <meta name="theme-color" content="#f4f1ec" />
 <link rel="icon" type="image/png" href="/assets/icon-64.png" />
 <link rel="apple-touch-icon" href="/assets/icon-180.png" />
-<link rel="preload" href="/assets/typewriter.glb" as="fetch" crossorigin />
+<link rel="preload" href="${MODEL_URL}" as="fetch" crossorigin />
+<link rel="preload" href="${PAPER_URL}" as="image" />
 <script>(function () {   // ?lang= > saved choice > browser language; set before first paint so nothing flips
   var l = null; try { l = new URLSearchParams(location.search).get("lang") || localStorage.getItem("dt-lang"); } catch (e) {}
   if (l !== "en" && l !== "zh") l = /^zh/i.test(navigator.language || "") ? "zh" : "en";
@@ -251,7 +252,7 @@ export function page(sizes: number[]): string {
 <div id="story">
   <div class="sticky">
     <div id="stage" tabindex="-1" aria-label="3D typewriter">
-      <img class="poster" src="/assets/hero.webp" alt="Desk Typewriter" width="1200" height="927" />
+      <img class="poster" src="/assets/hero.webp?v=${VERSION}" alt="Desk Typewriter" width="1200" height="927" />
       <div id="tw-loading" data-label=""></div>
       <textarea id="tw-input" aria-label="Type on the typewriter" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
       <div id="tw-preedit"></div>
@@ -307,7 +308,7 @@ export function page(sizes: number[]): string {
   <h2 class="rv"><span class="en le">Put one on your desk.</span><span class="zh lz">选你的电脑，放一台在桌面上。</span></h2>
   <p class="lead rv">${T(`免费，版本 ${VERSION}。装好后它停在屏幕右下角，点一下或用快捷键展开。`, `Free, version ${VERSION}. It parks in the corner of your screen — click it or press the shortcut to open.`)}</p>
   <div class="builds">
-    ${builds.map((b) => `<a class="build rv" data-id="${b.id}" href="/dl/${b.id}"><span class="os">${b.icon}${b.id === "win" ? "Windows" : "macOS"}</span><span class="t">${b.id === "win" ? "Windows 10 / 11" : b.id === "mac-arm64" ? "Apple silicon" : "Intel Mac"}<small>${b.id === "win" ? T("64 位电脑", "64-bit PCs") : T(esc(b.short), b.id === "mac-arm64" ? "M-series chips" : "Intel chips")}</small></span><span class="d">${T(esc(b.detail), esc(b.detailEn))}</span><span class="go"><span>${mb(b.size)}</span><b>${T("下载", "Get")}</b></span></a>`).join("\n    ")}
+    ${builds.map((b) => `<a class="build rv" data-id="${b.id}" href="${downloadUrl(b.id)}"><span class="os">${b.icon}${b.id === "win" ? "Windows" : "macOS"}</span><span class="t">${b.id === "win" ? "Windows 10 / 11" : b.id === "mac-arm64" ? "Apple silicon" : "Intel Mac"}<small>${b.id === "win" ? T("64 位电脑", "64-bit PCs") : T(esc(b.short), b.id === "mac-arm64" ? "M-series chips" : "Intel chips")}</small></span><span class="d">${T(esc(b.detail), esc(b.detailEn))}</span><span class="go"><span>${mb(b.size)}</span><b>${T("下载", "Get")}</b></span></a>`).join("\n    ")}
   </div>
   <p class="hint" id="chipHint"></p>
   <div class="install">
@@ -400,7 +401,7 @@ export function page(sizes: number[]): string {
   document.querySelectorAll(".rv").forEach(function (el, i) { el.style.transitionDelay = (i % 3) * 80 + "ms"; io.observe(el); });
 })();
 </script>
-<script type="module" src="/assets/demo.js"></script>
+<script type="module" src="/assets/demo.js?v=${VERSION}"></script>
 </body>
 </html>`;
 }

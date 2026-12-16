@@ -48,12 +48,13 @@ export interface StoreData {
 }
 
 /** Where the typewriter parks when collapsed, and where it sits when open (null = bottom centre). */
-export interface TypewriterUi { corner: "left" | "right"; pos: { x: number; y: number } | null; yaw?: number; pitch?: number }
+export interface TypewriterUi { corner: "left" | "right"; pos: { x: number; y: number } | null; yaw?: number; pitch?: number; zoom?: number }
 
 export const DEFAULT_SERVER =
   process.env.DESK_SERVER || process.env.DESK_SERVER_DEFAULT || "http://127.0.0.1:8787";
 
 export function defaults(): StoreData {
+  const atelier = process.env.DESK_ATELIER === "1";
   return {
     identity: null,
     settings: {
@@ -61,8 +62,8 @@ export function defaults(): StoreData {
       volume: 0.6,
       soundPack: "typewriter",
       ambient: true,
-      lan: true,
-      bluetooth: true,
+      lan: !atelier,
+      bluetooth: !atelier,
       lanNickname: "",
       dnd: false,
       feedPosition: "center",
@@ -71,7 +72,7 @@ export function defaults(): StoreData {
     },
     friends: [], pending: [], blocked: [], outgoing: [], history: [],
     draft: "", lastTo: null, seen: [], held: [], stuck: [],
-    typewriterUi: { corner: "right", pos: null },
+    typewriterUi: { corner: "right", pos: null, yaw: -0.36, pitch: 0.105, zoom: 1.15 },
     lan: { id: crypto.randomUUID(), friends: [], outgoing: [], incoming: [] },
   };
 }
@@ -100,6 +101,12 @@ export class Store {
       const out = { ...base, ...raw, settings: { ...base.settings, ...(raw.settings && typeof raw.settings === "object" ? raw.settings : {}) } } as StoreData;
       for (const k of ["friends", "pending", "blocked", "outgoing", "history", "seen", "held", "stuck"] as const) {
         if (!Array.isArray(raw[k])) (out as unknown as Record<string, unknown>)[k] = base[k];
+      }
+      // Older installs can have a dock position without any saved camera angles.
+      if (raw.typewriterUi && typeof raw.typewriterUi === "object") {
+        out.typewriterUi = { ...base.typewriterUi, ...raw.typewriterUi };
+      } else {
+        out.typewriterUi = base.typewriterUi;
       }
       const id = raw.identity;
       const ok = id && typeof id === "object" &&

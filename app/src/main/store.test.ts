@@ -12,6 +12,16 @@ describe("Store", () => {
     expect(s.data).toEqual({ ...defaults(), lan: { ...defaults().lan, id: expect.any(String) } });
   });
 
+  it("keeps a 0.1.0 user's saved position, angles and draft while filling new view defaults", () => {
+    const d = dir();
+    const ui = { corner: "left", pos: { x: 102, y: 98 }, yaw: 0, pitch: -0.1 };
+    writeFileSync(join(d, "state.json"), JSON.stringify({ typewriterUi: ui, draft: "未完成" }));
+    const s = new Store(d);
+    expect(s.data.draft).toBe("未完成");
+    expect(s.data.typewriterUi).toEqual({ ...ui, zoom: 1.15 });
+    expect(defaults().typewriterUi).toMatchObject({ yaw: -0.36, pitch: 0.105 });
+  });
+
   it("persists updates", () => {
     const d = dir();
     new Store(d).update((x) => { x.draft = "草稿"; });

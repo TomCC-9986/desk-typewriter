@@ -39,6 +39,16 @@ void app.whenReady().then(() => {
   powerMonitor.on("resume", () => hub.reconnect());
   powerMonitor.on("unlock-screen", () => hub.reconnect());
   win.restoreStuck();
-  void win.parkTypewriter(hub.typewriterInit()); // mini typewriter in its corner
-  if (!store.data.identity) win.showPanel("me");
+  if (process.env.DESK_ATELIER === "1") {
+    const preview = process.argv.includes("--show-model");
+    const init = hub.typewriterInit();
+    // Only update the old factory view for this preview. Respect custom views.
+    if (preview && init.ui?.yaw === -0.36 && init.ui.pitch === 0.045 && init.ui.zoom === 1.15) {
+      init.ui = { ...init.ui, pitch: 0.105 };
+    }
+    void win.showTypewriter(init, preview);
+  } else {
+    void win.parkTypewriter(hub.typewriterInit());
+    if (!store.data.identity) win.showPanel("me");
+  }
 });

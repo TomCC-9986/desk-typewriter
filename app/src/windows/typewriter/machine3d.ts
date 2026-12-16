@@ -1,5 +1,5 @@
 /**
- * Real-time 3D manual typewriter (three.js), built from primitives.
+ * Real-time 3D manual typewriter (three.js), loaded from the Blender rig.
  * Mechanics follow a real portable:
  *  - a key press drives its type bar up out of the semicircular basket to the printing point;
  *  - the escapement then lets the carriage (platen, paper, knobs, lever) jump one space LEFT;
@@ -10,7 +10,9 @@
  */
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
+import { charWidth } from "../../lib/layout";
+import { keyForCharacter } from "../../lib/keycaps";
+import { finishLibrary, windowRoom } from "./atelierFinish";
 import modelBytes from "./model/typewriter.glb";
 
 /** Product-studio light for reflections: dim warm-grey room, big overhead softbox, key box front-left, strip on the right
@@ -51,7 +53,6 @@ function studioMaterial(src: THREE.MeshStandardMaterial): THREE.Material {
   if (name === "cream") { src.roughness = 0.38; }
   return src;
 }
-import { charWidth } from "../../lib/layout";
 
 export interface PaperCell { ch: string; struck: boolean; i: number }
 
@@ -60,31 +61,15 @@ export const COLS = 24;            // width units per line (CJK = 2)
 const PITCH = 0.0052;              // carriage step per width unit
 const LINE = PITCH * 28 / 9.9;     // line height, same proportion as the 2D paper
 const TEXT_W = COLS * PITCH;
-const PAPER_W = 0.17;
-const PAPER_LEN = 0.8;            // long sheet: room for ~50 lines
-const TOP_MARGIN = 0.016;
-const PAPER_PX = 1536;             // texture width: ~9 px/mm so the type stays crisp when the machine is shown large
-const PX_PER_M = PAPER_PX / PAPER_W;
-
-// platen geometry comes from the Blender model (empties "platen_axis" and "print_point")
-let PLATEN_C = new THREE.Vector3(0, 0.146, -0.112);
-let PLATEN_R = 0.0205;
-let PRINT_PHI = THREE.MathUtils.degToRad(-8);
-let LEAVE_PHI = THREE.MathUtils.degToRad(12);
+const PAPER_PX = 1536;
+const PRINT_PHI = THREE.MathUtils.degToRad(32);
+const LEAVE_PHI = THREE.MathUtils.degToRad(36);
+const BEND = 0.02;
 const SHEET_LEAN = THREE.MathUtils.degToRad(15);   // standing sheet's lean back from vertical
 const START_PHI = THREE.MathUtils.degToRad(-70);
-let PAPER_R = PLATEN_R + 0.0007;
-let PRINT_POINT = new THREE.Vector3();
-
 const CAM_TARGET = new THREE.Vector3(-0.045, 0.17, -0.01);
 const CAM_HOME = new THREE.Vector3(-0.2, 0.72, 1.46);
 const SIGN_FACE = 0.42;            // desk sign yaw relative to the machine at rest
-
-// ---------- palette ----------
-const C = {
-  mint: 0x7fa48d, cream: 0xe9dfc8, ink: 0x1d1b18, chrome: 0xd8d8d8, steel: 0x8a8b8d,
-  rubber: 0x141312, bakelite: 0x1a1918, well: 0x121110, orange: 0xc4512f, paper: 0xf6f1e6,
-};
 
 const rnd = (i: number, salt: number) => {
   const x = Math.sin(i * 12.9898 + salt * 78.233) * 43758.5453;
@@ -98,17 +83,20 @@ export class Typewriter3D {
   readonly canvas: HTMLCanvasElement;
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
+  private studioLights: { key: THREE.DirectionalLight; fill: THREE.DirectionalLight; rim: THREE.DirectionalLight; floor: THREE.Mesh };
+  private deskShadows = new THREE.Group();
+  private signShadow = new THREE.Group();
   private camera: THREE.PerspectiveCamera;
   private carriage = new THREE.Group();
   private rig = new THREE.Group();      // everything that turns when the user rotates the machine
-  private platen!: THREE.Mesh;
-  private lever!: THREE.Group;
+  private platen!: THREE.Object3D;
+  private lever!: THREE.Object3D;
   private paper!: THREE.Mesh;
   private paperCanvas = document.createElement("canvas");
   private paperTex: THREE.CanvasTexture;
   private keys = new Map<string, THREE.Object3D>();
   private bars: { mesh: THREE.Object3D; rest: THREE.Quaternion; hit: THREE.Quaternion }[] = [];
-  private ribbon!: THREE.Mesh;
+  private ribbon!: THREE.Object3D;
   private tweens: Tween[] = [];
   private platenBase = new THREE.Quaternion();
   private leverBase = new THREE.Quaternion();
@@ -117,13 +105,24 @@ export class Typewriter3D {
   private barFlight: { bar: { mesh: THREE.Object3D; rest: THREE.Quaternion; hit: THREE.Quaternion }; resolve: () => void; tween: Tween } | null = null;
   ready: Promise<void>;
   private running = false;
-  private feed = TOP_MARGIN;        // metres of paper past the printing point
+  private dirty = true;
+  private platenCentre = new THREE.Vector3();
+  private platenRadius = 0.0215;
+  private paperRadius = this.platenRadius + 0.0007;
+  private printPoint = new THREE.Vector3();
+  private paperWidth = 0.17;
+  private topMargin = 0.016;
+  private paperLength = 0.8;
+  private ribbonTravel = 0.016;
+  private baselineLift = 0;
+  private lastPaperTop = NaN;
+  private feed = this.topMargin;        // metres of paper past the printing point
   private carriageX = TEXT_W / 2;
   private paperLift = 0;            // used when the sheet is pulled out
 
   /** head: px of empty canvas above the machine frame (room for the standing sheet); the framing is unchanged. */
-  /** modelUrl: load a (meshopt-compressed) model from the web instead of the bundled one (the download site). */
-  constructor(width: number, height: number, head = 0, private modelUrl?: string) {
+  /** The download page supplies versioned URLs for the model and paper texture. */
+  constructor(width: number, height: number, head = 0, private modelUrl?: string, private stockUrl = "img/Stock.png") {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
     this.renderer.setSize(width, height);
@@ -135,25 +134,21 @@ export class Typewriter3D {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.canvas = this.renderer.domElement;
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(studioEnvironment(), 0.02).texture;
-    this.scene.environmentIntensity = 0.75;
-
     // the original 22 deg view of the frame (height - head) sits at the bottom of a taller canvas: render a window
     // [0, height] of a virtual image centred on the frame's centre
     this.camera = new THREE.PerspectiveCamera(22, 1, 0.05, 10);
     this.frame(width, height, head);
-    this.camera.position.set(-0.2, 0.72, 1.46);
+    this.camera.position.copy(CAM_HOME);
     this.camera.lookAt(CAM_TARGET);
 
     this.paperCanvas.width = PAPER_PX;
-    this.paperCanvas.height = Math.round(PAPER_LEN * PX_PER_M);
+    this.paperCanvas.height = Math.round(this.paperLength * PAPER_PX / this.paperWidth);
     this.paperTex = new THREE.CanvasTexture(this.paperCanvas);
     this.paperTex.colorSpace = THREE.SRGBColorSpace;
     this.paperTex.flipY = false;
     this.paperTex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();   // the upper sheet leans back: sharp at grazing angles
 
-    this.lights();
+    this.studioLights = this.lights();
     this.rig.add(this.carriage);
     this.scene.add(this.rig);
     this.drawPaper([]);
@@ -162,14 +157,14 @@ export class Typewriter3D {
   }
 
   // ======================================================== building
-  private add(mesh: THREE.Mesh, parent: THREE.Object3D = this.scene): THREE.Mesh {
+  private add<T extends THREE.Mesh>(mesh: T, parent: THREE.Object3D = this.scene): T {
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     parent.add(mesh);
     return mesh;
   }
 
-  private lights(): void {
+  private lights() {
     const key = new THREE.DirectionalLight(0xfff1df, 1.5); // near-neutral warm white: the model colours are calibrated to neutral light (refs/三视图.jpg)
     key.position.set(-0.6, 1.1, 0.7);
     key.castShadow = true;
@@ -190,9 +185,70 @@ export class Typewriter3D {
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
     this.scene.add(floor);
+    return { key, fill, rim, floor };
   }
 
-  /** Load the Blender model and pick out the moving parts by name. */
+  /** Feathered desktop occlusion. The real key-light shadow still falls on the machine itself. */
+  private addDeskShadows(): void {
+    this.studioLights.floor.visible = false;
+    const footprint = (parent: THREE.Object3D, w: number, h: number, z: number, spread: number) => {
+      // Geometry in mm. Pad the texture by 4 blur radii so it fades to completely transparent.
+      const pad = spread * 4;
+      const canvas = document.createElement("canvas");
+      canvas.width = w + pad * 2;
+      canvas.height = h + pad * 2;
+      const ctx = canvas.getContext("2d")!;
+      const layer = (inset: number, blur: number, offset: number, opacity: number) => {
+        ctx.filter = "blur(" + blur + "px)";
+        ctx.fillStyle = "rgba(255,255,255," + opacity + ")";
+        ctx.beginPath();
+        ctx.roundRect(pad + inset + offset, pad + inset - offset / 3, w - 2 * inset, h - 2 * inset, spread * 1.35);
+        ctx.fill();
+      };
+      layer(0, spread, spread * 0.45, 0.25);
+      layer(spread * 0.25, spread * 0.33, 1, 0.48);
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(canvas.width / 1000, canvas.height / 1000),
+        new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(canvas), color: 0x180f08,
+          transparent: true, depthWrite: false, toneMapped: false }));
+      mesh.position.set(0, -0.0002, z / 1000);
+      mesh.rotation.x = -Math.PI / 2;
+      parent.add(mesh);
+    };
+    // Match the 333 x 373 mm base and the card's 150 x 34 mm foot. Keep margins out of hit/framing boxes.
+    footprint(this.deskShadows, 333, 373, -22.5, 24);
+    footprint(this.signShadow, 150, 34, 0, 9);
+    this.signShadow.position.copy(this.sign.position);
+    this.signShadow.visible = this.sign.visible;
+    this.signShadow.rotation.copy(this.sign.rotation);
+    this.deskShadows.rotation.copy(this.rig.rotation);
+    this.deskShadows.add(this.signShadow);
+    this.scene.add(this.deskShadows);
+  }
+
+  private setAtelierLighting(): void {
+    this.addDeskShadows();
+    const { key, fill, rim } = this.studioLights;
+    key.position.set(-1.32, 0.99, 0.33);
+    key.intensity = 2.04;
+    key.color.set(0xfff3da);
+    // Use the scale of this machine for depth precision and contact shadows between the small linkages.
+    key.shadow.camera.near = 0.1;
+    key.shadow.camera.far = 2.9;
+    key.shadow.camera.updateProjectionMatrix();
+    key.shadow.bias = -0.00012;
+    key.shadow.normalBias = 0.00065;
+    key.shadow.radius = 3.5;
+    fill.intensity = 0.19;
+    fill.color.set(0xfff0e0);
+    rim.position.set(-0.9, 0.55, -0.38);
+    rim.intensity = 0.3;
+    rim.color.set(0xfff6ed);
+    this.scene.environmentIntensity = 0.65;
+    this.renderer.toneMapping = THREE.AgXToneMapping;
+    this.renderer.toneMappingExposure = 1.29;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+  }
+
   /** Size the canvas; the 22 deg view of the frame (height - head) sits at the bottom, with head px of headroom above. */
   private vw = 860; private vh = 680; private vhead = 0;
   private frame(width: number, height: number, head: number): void {
@@ -202,18 +258,20 @@ export class Typewriter3D {
     this.camera.aspect = width / fullH;
     if (head || this.lift || this.shiftX) this.camera.setViewOffset(width, fullH, this.shiftX, this.lift, width, height); else this.camera.clearViewOffset();
     this.camera.updateProjectionMatrix();
+    this.dirty = true;
   }
   private floorMat = new THREE.ShadowMaterial({ opacity: 0.22 });
   /** Studio look for the product page: the key light from straight above, so the shadow sits softly under the machine. */
   studioShadow(opacity = 0.16): void {
     this.floorMat.opacity = opacity;
+    this.dirty = true;
     this.scene.traverse((o) => {
       const l = o as THREE.DirectionalLight;
       if (l.isDirectionalLight && l.castShadow) { l.position.set(-0.25, 1.4, 0.45); l.shadow.radius = 22; }
     });
   }
   /** Hide the desk sign (the product page shows the machine alone). */
-  showSign(v: boolean): void { this.sign.visible = v; for (const m of this.signMeshes) m.visible = v; }
+  showSign(v: boolean): void { this.dirty = true; this.signShadow.visible = this.sign.visible = v; for (const m of this.signMeshes) m.visible = v; }
   /** px the picture is shifted up / left (product page framing). */
   lift = 0;
   shiftX = 0;
@@ -250,77 +308,156 @@ export class Typewriter3D {
   }
   /** >1 frames the machine tighter (the product page shows it large). */
   zoom = 1;
-  setPixelRatio(r: number): void { this.renderer.setPixelRatio(r); }
+  setPixelRatio(r: number): void { this.renderer.setPixelRatio(r); this.dirty = true; }
   /** Resize the canvas (web page layout). */
   resize(width: number, height: number, head = 0): void {
     this.renderer.setSize(width, height);
     this.frame(width, height, head);
   }
 
+  /** Batch opaque draw submissions while keeping each GLB part for animation, picking and framing. */
+  private batchParts(model: THREE.Object3D): void {
+    if (!this.renderer.extensions.has("WEBGL_multi_draw")) return;
+    const groups = new Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.Material>[]>();
+    model.traverse((object) => {
+      const m = object as THREE.Mesh<THREE.BufferGeometry, THREE.Material>;
+      if (!m.isMesh || Array.isArray(m.material) || m.material.transparent || m.matrixWorld.determinant() <= 0) return;
+      const g = m.geometry;
+      const signature = Object.keys(g.attributes).sort().map(k => {
+        const a = g.attributes[k];
+        return [k, a.itemSize, a.normalized, a.array.constructor.name].join("/");
+      });
+      const key = [m.material.uuid, !!g.index, ...signature].join("|");
+      const set = groups.get(key) ?? [];
+      set.push(m);
+      groups.set(key, set);
+    });
+    const draws: { mesh: THREE.Mesh; batch: THREE.BatchedMesh; id: number }[] = [];
+    for (const parts of groups.values()) {
+      if (parts.length < 3) continue;
+      const geometries = [...new Set(parts.map(m => m.geometry))];
+      const vertices = geometries.reduce((s, g) => s + g.attributes.position.count, 0);
+      const indices = geometries.reduce((s, g) => s + (g.index?.count ?? 0), 0);
+      const batch = new THREE.BatchedMesh(parts.length, vertices, indices, parts[0].material);
+      batch.frustumCulled = batch.perObjectFrustumCulled = batch.sortObjects = false;
+      const ids = new Map(geometries.map(g => [g, batch.addGeometry(g)]));
+      this.add(batch);
+      for (const mesh of parts) {
+        mesh.layers.set(1); // raycast the originals but draw only the batch
+        draws.push({ mesh, batch, id: batch.addInstance(ids.get(mesh.geometry)!) });
+      }
+    }
+    this.raycaster.layers.enable(1);
+    this.scene.onBeforeRender = () => {
+      // WebGLRenderer has updated world matrices, but has not yet rendered the shadow pass.
+      for (const { mesh, batch, id } of draws) batch.setMatrixAt(id, mesh.matrixWorld);
+    };
+  }
+
   private async load(): Promise<void> {
-    const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+    const loader = new GLTFLoader();
     let buf: ArrayBuffer;
-    if (this.modelUrl) buf = await (await fetch(this.modelUrl)).arrayBuffer();
-    else { const bytes = modelBytes as Uint8Array; buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer; }
-    const gltf = await loader.parseAsync(buf, "");
-    const model = gltf.scene;
+    if (this.modelUrl) {
+      // Only the download page uses meshopt. The desktop CSP disables WebAssembly.
+      const { MeshoptDecoder } = await import("three/examples/jsm/libs/meshopt_decoder.module.js");
+      loader.setMeshoptDecoder(MeshoptDecoder);
+      buf = await (await fetch(this.modelUrl)).arrayBuffer();
+    } else {
+      const bytes = modelBytes as Uint8Array;
+      buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    }
+    const { scene: model } = await loader.parseAsync(buf, "");
+    const node = (n: string) => model.getObjectByName(n);
+    const atelier = !!node("atelier_v2");
+    const finish = finishLibrary(this.renderer.capabilities.getMaxAnisotropy());
+    const room = atelier ? windowRoom() : studioEnvironment();
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(room, atelier ? 0.012 : 0.02).texture;
+    this.scene.environmentIntensity = 0.75;
+    pmrem.dispose();
+    room.traverse(o => {
+      if (o instanceof THREE.Mesh) { o.geometry.dispose(); o.material.dispose(); }
+    });
     model.traverse((o) => {
       const m = o as THREE.Mesh;
-      if (m.isMesh) { m.castShadow = true; m.receiveShadow = true; m.material = studioMaterial(m.material as THREE.MeshStandardMaterial); }
+      if (m.isMesh) {
+        m.castShadow = m.receiveShadow = true;
+        if (!atelier) m.material = studioMaterial(m.material as THREE.MeshStandardMaterial);
+        else m.material = finish(m);
+      }
+      // Three strips punctuation such as the period when sanitizing animation bindings.
+      if (o.name.startsWith("key_")) this.keys.set((o.userData.name || o.name).slice(4), o);
     });
-    this.rig.add(model);
     model.updateMatrixWorld(true);
-    const node = (n: string) => model.getObjectByName(n);
-    const world = (n: string) => node(n)!.getWorldPosition(new THREE.Vector3());
+    const axis = node("platen_axis")!;
+    this.platenCentre = axis.getWorldPosition(new THREE.Vector3());
+    this.platenRadius = axis.scale.x;
+    this.paperRadius = this.platenRadius + 0.0007;
+    this.printPoint = this.platenCentre.clone().addScaledVector(
+      new THREE.Vector3(0, Math.sin(PRINT_PHI), Math.cos(PRINT_PHI)), this.paperRadius);
 
-    PLATEN_C = world("platen_axis");
-    PLATEN_R = node("platen_axis")!.scale.x || PLATEN_R;
-    PAPER_R = PLATEN_R + 0.0007;
-    PRINT_POINT = world("print_point");
-    // print a little above the platen's equator so the typist can see the fresh line
-    // the platen sits low behind the housing (refs/三视图.jpg): strike high on its front so the fresh line clears the deck
-    PRINT_PHI = THREE.MathUtils.degToRad(32);
-    PRINT_POINT = new THREE.Vector3(0, PLATEN_C.y + Math.sin(PRINT_PHI) * PAPER_R, PLATEN_C.z + Math.cos(PRINT_PHI) * PAPER_R);
-    LEAVE_PHI = PRINT_PHI + THREE.MathUtils.degToRad(4);   // sheet leans back ~30 deg like the side view
-
-    // re-parent the carriage parts under our own group so we can slide it
     const car = node("carriage")!;
-    this.platen = node("platen") as THREE.Mesh;
+    this.platen = node("platen")!;
     this.platenBase = this.platen.quaternion.clone();
-    this.lever = node("lever") as THREE.Group;
+    this.lever = node("lever")!;
     this.leverBase = this.lever.quaternion.clone();
-    this.ribbon = node("ribbon") as THREE.Mesh;
-    this.ribbon.position.y -= 0.009;                  // ribbon vibrator rests below the printing line
-    const guide = node("type_guide");
-    if (guide) guide.position.y -= 0.008;
-    // paper bail sits higher up the sheet so the line just typed stays in view
-    car.traverse((o) => {
-      if (o.name.startsWith("bail")) { o.position.y += 0.012; o.position.z -= 0.006; }
-      if (o.name === "scale") { o.position.y -= 0.016; o.position.z += 0.004; } // margin scale below the printing line
-    });
-    this.carriage.add(car); // after looking up its children: they leave `model` with it
-    model.traverse((o) => {
-      if (o.name.startsWith("key_")) this.keys.set(o.name.slice(4), o as THREE.Group);
-    });
-    for (let i = 0; i < 36; i++) {
-      const bar = node(`bar_${String(i).padStart(2, "0")}`);
-      const mesh = node(`barmesh_${String(i).padStart(2, "0")}`);
-      if (!bar || !mesh) continue;
+    this.ribbon = node("ribbon")!;
+    if (atelier) {
+      // Keep the original printable length and cursor position even if a draft arrived before the GLB.
+      const stock = new Image();
+      stock.src = this.stockUrl;
+      await stock.decode();
+      this.stock = stock;
+      if (!this.modelUrl) {
+        // Leave room for the envelope's outer corner at full tilt without shrinking the machine.
+        this.shiftX = -18;
+        this.lift = 28;
+        this.reframe();
+      }
+      this.setAtelierLighting();
+      this.paperWidth = 0.244;
+      this.baselineLift = 0.0032; // centre the impression between the ribbon fork and the paper bail
+      const extra = 0.14 - this.topMargin;
+      this.topMargin += extra;
+      this.paperLength += extra;
+      this.feed += extra;
+      this.paperCanvas.height = Math.round(this.paperLength * PAPER_PX / this.paperWidth);
+      this.drawPaper(this.lastRows);
+      this.ribbonTravel = 0.0108;
+    } else {
+      // Legacy models were exported in a different rest pose.
+      this.ribbon.position.y -= 0.009;
+      const guide = node("type_guide");
+      if (guide) guide.position.y -= 0.008;
+      car.traverse((o) => {
+        if (o.name.startsWith("bail")) { o.position.y += 0.012; o.position.z -= 0.006; }
+        if (o.name === "scale") { o.position.y -= 0.016; o.position.z += 0.004; }
+      });
+    }
+
+    // Resolve in model space before attaching to the user's possibly rotated rig.
+    model.traverse((bar) => {
+      if (!/^bar_\d+$/.test(bar.name)) return;
+      const mesh = bar.getObjectByName("barmesh_" + bar.name.slice(4));
+      if (!mesh) return;
       const pivot = bar.getWorldPosition(new THREE.Vector3());
       const restDir = mesh.getWorldPosition(new THREE.Vector3()).sub(pivot).normalize();
-      const target = PRINT_POINT.clone().add(new THREE.Vector3(0, Math.sin(PRINT_PHI), Math.cos(PRINT_PHI)).multiplyScalar(0.003)); // stop just short of the paper
+      const target = this.printPoint.clone().addScaledVector(new THREE.Vector3(0, Math.sin(PRINT_PHI), Math.cos(PRINT_PHI)), 0.003);
       const hitDir = target.sub(pivot).normalize();
       const rest = bar.quaternion.clone();
       const hit = new THREE.Quaternion().setFromUnitVectors(restDir, hitDir).multiply(rest);
-      this.bars.push({ mesh: bar as unknown as THREE.Mesh, rest, hit });
-    }
-
-    // paper (geometry rebuilt from the feed position)
-    // paper keeps its contrast: no tone-map squash, a touch of self-light so the sheet leaning back away from the key light
-    // doesn't go grey, and a sharper mip choice (-0.6 LOD) for the text seen at an angle
-    // lit like real paper; a little sheen-free self light only so the standing sheet's back-lit side isn't muddy
+      this.bars.push({ mesh: bar, rest, hit });
+    });
+    this.bars.sort((a, b) => a.mesh.name.localeCompare(b.mesh.name));
+    this.batchParts(model);
+    this.rig.add(model);
+    this.carriage.add(car);
+    this.platenAngle = -this.feed / this.platenRadius;
+    // A little diffuse bounce keeps the angled sheet legible.
     const mat = new THREE.MeshStandardMaterial({ map: this.paperTex, roughness: 0.95, side: THREE.DoubleSide,
       emissive: 0xffffff, emissiveMap: this.paperTex, emissiveIntensity: 0.08 });
+    if (atelier) mat.color.setRGB(0.97, 0.9, 0.81);
+    mat.shadowSide = THREE.BackSide; // avoid a shadow-map seam across the front of the single sheet
     mat.onBeforeCompile = (sh) => {   // slightly sharper mip choice for the text
       sh.fragmentShader = sh.fragmentShader.replace("#include <map_fragment>",
         "#ifdef USE_MAP\n  diffuseColor *= texture2D( map, vMapUv, -0.4 );\n#endif");
@@ -331,20 +468,20 @@ export class Typewriter3D {
   }
 
   // ======================================================== paper path (in carriage space)
-  private arcLen(phi: number): number { return (phi - START_PHI) * PAPER_R; }
+  private arcLen(phi: number): number { return (phi - START_PHI) * this.paperRadius; }
 
   /** Point + tangent along the paper path at arc length s (around the platen, then straight up). */
   private pathPoint(s: number): { p: THREE.Vector3; n: THREE.Vector3 } {
     const arcEnd = this.arcLen(LEAVE_PHI);
     if (s <= arcEnd) {
-      const phi = START_PHI + s / PAPER_R;
-      const p = new THREE.Vector3(0, PLATEN_C.y + Math.sin(phi) * PAPER_R, PLATEN_C.z + Math.cos(phi) * PAPER_R);
+      const phi = START_PHI + s / this.paperRadius;
+      const p = new THREE.Vector3(0, this.platenCentre.y + Math.sin(phi) * this.paperRadius, this.platenCentre.z + Math.cos(phi) * this.paperRadius);
       return { p, n: new THREE.Vector3(0, Math.sin(phi), Math.cos(phi)) };
     }
     // after the platen the sheet bends smoothly (over BEND) from its exit angle to standing up with a slight lean, like a
     // real typewriter: a sheet lying far back is seen nearly edge-on and its text smears
-    const base = new THREE.Vector3(0, PLATEN_C.y + Math.sin(LEAVE_PHI) * PAPER_R, PLATEN_C.z + Math.cos(LEAVE_PHI) * PAPER_R);
-    const a0 = LEAVE_PHI, a1 = SHEET_LEAN, BEND = 0.02;   // angles of the tangent from vertical (tilting back)
+    const base = new THREE.Vector3(0, this.platenCentre.y + Math.sin(LEAVE_PHI) * this.paperRadius, this.platenCentre.z + Math.cos(LEAVE_PHI) * this.paperRadius);
+    const a0 = LEAVE_PHI, a1 = SHEET_LEAN;   // angles of the tangent from vertical (tilting back)
     const d = s - arcEnd;
     const at = (a: number) => new THREE.Vector3(0, Math.cos(a), -Math.sin(a));
     const nrm = (a: number) => new THREE.Vector3(0, Math.sin(a), Math.cos(a));
@@ -355,30 +492,40 @@ export class Typewriter3D {
   }
 
   private rebuildPaper(): void {
-    const sPrint = this.arcLen(PRINT_PHI);
-    const top = sPrint + this.feed + this.paperLift;        // where the paper's top edge is
-    const bottom = Math.max(0, top - PAPER_LEN);
-    const N = 90;
-    const pos: number[] = [], uv: number[] = [], idx: number[] = [];
-    for (let j = 0; j <= N; j++) {
-      const s = bottom + (top - bottom) * (j / N);
-      const { p } = this.pathPoint(s);
-      const v = (top - s) / PAPER_LEN;  // 0 = top edge of the sheet
-      pos.push(-PAPER_W / 2, p.y, p.z, PAPER_W / 2, p.y, p.z);
-      uv.push(0, v, 1, v);
-      if (j) idx.push((j - 1) * 2, j * 2, (j - 1) * 2 + 1, (j - 1) * 2 + 1, j * 2, j * 2 + 1);
+    const top = Math.max(0, this.arcLen(PRINT_PHI) + this.feed + this.paperLift);
+    if (top === this.lastPaperTop) return; // a horizontal carriage step only moves the parent
+    this.lastPaperTop = top;
+    const bottom = Math.max(0, top - this.paperLength);
+    const bendEnd = Math.max(bottom, Math.min(top, this.arcLen(LEAVE_PHI) + BEND));
+    const N = 64;
+    const g = this.paper.geometry;
+    if (!g.index) {
+      const idx: number[] = [];
+      for (let i = 0; i <= N * 2; i += 2) idx.push(i, i + 1, i + 2, i + 1, i + 3, i + 2);
+      g.setIndex(idx);
+      for (const [name, size] of [["position", 3], ["normal", 3], ["uv", 2]] as const) {
+        g.setAttribute(name, new THREE.BufferAttribute(new Float32Array(2 * (N + 2) * size), size));
+      }
     }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-    g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
-    g.setIndex(idx);
-    g.computeVertexNormals();
-    this.paper.geometry.dispose();
-    this.paper.geometry = g;
+    const { position, normal, uv } = g.attributes;
+    // Keep the wrapped section smooth even on long drafts. One quad suffices for the standing sheet.
+    for (let j = 0; j <= N + 1; j++) {
+      const s = j > N ? top : bottom + (bendEnd - bottom) * (j / N);
+      const { p, n } = this.pathPoint(s);
+      for (let edge = 0; edge < 2; edge++) {
+        const i = j * 2 + edge;
+        position.setXYZ(i, (edge - 0.5) * this.paperWidth, p.y, p.z);
+        normal.setXYZ(i, n.x, n.y, n.z);
+        uv.setXY(i, edge, (top - s) / this.paperLength);
+      }
+    }
+    position.needsUpdate = normal.needsUpdate = uv.needsUpdate = true;
+    g.computeBoundingSphere();
   }
 
   /** Paint the typed rows onto the sheet. */
   private paperImg: HTMLImageElement | null = null;
+  private stock: HTMLImageElement | null = null;
   private lastRows: PaperCell[][] = [];
   /** The aged sheet from the reference photo (img/paper_aged.jpg), tiled down the long sheet with mirrored repeats. */
   private paperWaiters: (() => void)[] = [];
@@ -389,14 +536,22 @@ export class Typewriter3D {
       this.paperImg.src = "img/paper_aged.jpg";
     }
     if (redraw && !this.paperImg.complete) this.paperWaiters.push(redraw);
-    const im = this.paperImg;
+    const stock = g.canvas === this.paperCanvas ? this.stock : null;
+    const im = stock ?? this.paperImg;
     if (!im.complete || !im.naturalWidth) { g.fillStyle = "#e9cfab"; g.fillRect(0, 0, W, H); return; }
-    const th = Math.round(im.naturalHeight * W / im.naturalWidth);
-    for (let y = 0, i = 0; y < H; y += th, i++) {
+    // The master sheet is darkened at its edges. Retain its top edge once and mirror
+    // just the interior on long drafts, so no darker lines run through the text.
+    const trim = stock ? Math.round(im.naturalHeight * 0.12) : 0;
+    for (let y = 0, i = 0; y < H; i++) {
+      const top = i === 0 ? 0 : trim;
+      const h = im.naturalHeight - trim - top;
+      const th = Math.round(h * W / im.naturalWidth);
       g.save();
-      if (i % 2) { g.translate(0, y + th); g.scale(1, -1); g.drawImage(im, 0, 0, W, th); }
-      else g.drawImage(im, 0, y, W, th);
+      g.translate(0, y + (i % 2 ? th : 0));
+      if (i % 2) g.scale(1, -1);
+      g.drawImage(im, 0, top, im.naturalWidth, h, 0, 0, W, th);
       g.restore();
+      y += th;
     }
   }
 
@@ -406,14 +561,15 @@ export class Typewriter3D {
     const W = this.paperCanvas.width, H = this.paperCanvas.height;
     this.paperGround(g, W, H, () => this.drawPaper(this.lastRows));
     g.globalCompositeOperation = "multiply";   // ink sits in the paper: its mottling shows through
-    const left = (PAPER_W - TEXT_W) / 2 * PX_PER_M;
+    const PX_PER_M = PAPER_PX / this.paperWidth;
+    const left = (this.paperWidth - TEXT_W) / 2 * PX_PER_M;
     const pitch = PITCH * PX_PER_M, line = LINE * PX_PER_M;
     const size = pitch * 18 / 9.9; // same em/unit ratio as the 2D paper
     g.textBaseline = "alphabetic";
     g.textAlign = "center";
     rows.forEach((row, r) => {
       let u = 0;
-      const baseY = TOP_MARGIN * PX_PER_M + r * line;
+      const baseY = (this.topMargin - this.baselineLift) * PX_PER_M + r * line;
       for (const c of row) {
         const w = charWidth(c.ch);
         const cx = left + (u + w / 2) * pitch;
@@ -440,11 +596,13 @@ export class Typewriter3D {
     });
     g.globalCompositeOperation = "source-over";
     this.paperTex.needsUpdate = true;
+    this.dirty = true;
   }
 
   // ======================================================== state → pose
   private applyCarriage(): void {
     if (!this.loaded) return;
+    this.dirty = true;
     this.carriage.position.x = this.carriageX;
     this.platen.quaternion.copy(this.platenBase).premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), this.platenAngle));
     this.rebuildPaper();
@@ -455,15 +613,27 @@ export class Typewriter3D {
   }
 
   private targetX(col: number): number { return TEXT_W / 2 - col * PITCH; }
-  private targetFeed(row: number): number { return TOP_MARGIN + row * LINE; }
+  private targetFeed(row: number): number { return this.topMargin + row * LINE; }
 
   /** Jump without animation (e.g. when a draft is restored). */
   setPosition(row: number, col: number): void {
     this.carriageX = this.targetX(col);
     this.feed = this.targetFeed(row);
     this.paperLift = 0;
-    this.platenAngle = -this.feed / PLATEN_R;
+    this.platenAngle = -this.feed / this.platenRadius;
     this.applyCarriage();
+  }
+
+  /** An unused sheet rests centred in the housing. Bring it to the first column before typing. */
+  async beginLine(): Promise<void> {
+    await this.ready;
+    const from = this.carriageX;
+    const to = this.targetX(0);
+    if (Math.abs(from - to) < 0.0001) return;
+    await new Promise<void>(resolve => this.tween(125, k => {
+      this.carriageX = from + (to - from) * k * k * (3 - 2 * k);
+      this.applyCarriage();
+    }, resolve));
   }
 
   /** Escapement: carriage jumps to `col` (one space per unit) with a tiny settle. */
@@ -482,7 +652,7 @@ export class Typewriter3D {
       this.tween(110, (k) => {
         const e = 1 - (1 - k) ** 2;
         this.feed = fromF + (toF - fromF) * e;
-        this.platenAngle = rot0 - ((toF - fromF) / PLATEN_R) * e;
+        this.platenAngle = rot0 - ((toF - fromF) / this.platenRadius) * e;
         this.applyCarriage();
       });
       this.tween(330, (k) => {
@@ -493,7 +663,6 @@ export class Typewriter3D {
     });
   }
 
-  /** Key goes down, its type bar flies to the printing point. Resolves at the moment of impact. */
   /** Just push a key down (no type bar): pinyin keystrokes while the IME is composing. */
   pressKey(letter: string): void {
     if (!this.loaded) return;
@@ -503,14 +672,17 @@ export class Typewriter3D {
     this.tween(110, (k) => { key.position.y = y0 - 0.0035 * Math.sin(Math.min(1, k * 1.6) * Math.PI / 2) * (k < 0.6 ? 1 : (1 - k) / 0.4); });
   }
 
+  /** Key goes down, its type bar flies to the printing point. Resolves at the moment of impact. */
   strike(ch: string, withBar = true): Promise<void> {
     if (!this.loaded) return Promise.resolve();
-    const keyName = ch === " " ? "space" : this.keys.has(ch.toUpperCase()) ? ch.toUpperCase() : this.randomKey(ch);
-    const key = this.keys.get(keyName)!;
+    const keyName = keyForCharacter(ch);
+    const key = this.keys.get(keyName) ?? this.keys.get(this.randomKey(ch))!;
     const y0 = key.userData.y0 ?? (key.userData.y0 = key.position.y);
     this.tween(110, (k) => { key.position.y = y0 - 0.0035 * Math.sin(Math.min(1, k * 1.6) * Math.PI / 2) * (k < 0.6 ? 1 : (1 - k) / 0.4); });
     if (!withBar || ch === " ") return new Promise((r) => setTimeout(r, 30));
-    const bar = this.bars[((ch.codePointAt(0) ?? 0) * 7) % this.bars.length];
+    // Multiplication by seven aliases 42 bars down to six. Give each physical key its own bar.
+    const index = "1234567890-QWERTYUIOPASDFGHJKL;ZXCVBNM.".indexOf(keyName);
+    const bar = this.bars[(index === -1 ? ch.codePointAt(0) ?? 0 : index) % this.bars.length];
     const ry = this.ribbon.userData.y0 ?? (this.ribbon.userData.y0 = this.ribbon.position.y);
     // a new key press parks whatever bar is still in the air
     if (this.barFlight) {
@@ -524,7 +696,7 @@ export class Typewriter3D {
       flight.tween = this.tween(110, (k) => {
         const up = k < 0.4 ? (k / 0.4) ** 1.6 : 1 - ((k - 0.4) / 0.6) ** 0.8;
         bar.mesh.quaternion.slerpQuaternions(bar.rest, bar.hit, up);
-        this.ribbon.position.y = ry + 0.016 * up;     // ribbon lifts over the printing point only while striking
+        this.ribbon.position.y = ry + this.ribbonTravel * up;     // ribbon lifts over the printing point only while striking
         if (k >= 0.4) flight.resolve();
       }, () => { bar.mesh.quaternion.copy(bar.rest); this.ribbon.position.y = ry; if (this.barFlight === flight) this.barFlight = null; });
       this.barFlight = flight;
@@ -553,7 +725,7 @@ export class Typewriter3D {
     this.feed = -0.05;
     this.applyCarriage();
     const to = this.targetFeed(0);
-    this.tween(420, (k) => { this.feed = -0.05 + (to + 0.05) * (1 - (1 - k) ** 3); this.platenAngle = -this.feed / PLATEN_R; this.applyCarriage(); });
+    this.tween(420, (k) => { this.feed = -0.05 + (to + 0.05) * (1 - (1 - k) ** 3); this.platenAngle = -this.feed / this.platenRadius; this.applyCarriage(); });
   }
 
   // ======================================================== desk sign (walnut base + paper card)
@@ -591,7 +763,7 @@ export class Typewriter3D {
     holder.add(card);
     for (const m of [...parts, card]) { m.castShadow = true; m.receiveShadow = true; this.signMeshes.push(m); }
     this.sign.add(...parts, holder);
-    this.sign.position.set(-0.3, 0, -0.08);         // beside the machine's left flank
+    this.sign.position.set(-0.32, 0, -0.08);         // beside the machine's left flank
     this.sign.rotation.y = SIGN_FACE;                // turned toward the typist
     this.rig.add(this.sign);
     this.drawSign("", "");
@@ -604,7 +776,7 @@ export class Typewriter3D {
     const g = this.signCanvas.getContext("2d")!;
     const W = this.signCanvas.width, H = this.signCanvas.height;
     this.lastSign = [name, status];
-    this.paperGround(g, W, H, () => this.drawSign(...this.lastSign));   // same aged sheet as the paper in the machine
+    this.paperGround(g, W, H, () => this.drawSign(...this.lastSign));
     const hand = '"Hannotate SC", "HanziPen SC", "Kaiti SC", "STKaiti", "KaiTi", serif';
     const sans = '-apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
     // airmail border: red / blue diagonal stripes
@@ -661,6 +833,7 @@ export class Typewriter3D {
     g.fillStyle = "rgba(60, 46, 30, .72)"; g.font = `26px ${sans}`;
     g.fillText("↵ 寄出    ⇧↵ 换行    esc 收起    右键拖 旋转", B + 70, H - B - 34);
     this.signTex.needsUpdate = true;
+    this.dirty = true;
   }
 
 
@@ -734,6 +907,7 @@ export class Typewriter3D {
     const off = CAM_HOME.clone().sub(CAM_TARGET);
     const right = new THREE.Vector3().crossVectors(off, new THREE.Vector3(0, 1, 0)).normalize();
     off.applyAxisAngle(right, -p);
+    this.dirty = true;
     this.camera.position.copy(CAM_TARGET).add(off);
     this.camera.lookAt(CAM_TARGET);
     return p;
@@ -742,8 +916,9 @@ export class Typewriter3D {
   /** Turn the whole machine about the vertical axis (radians, clamped to ±45°). */
   setYaw(yaw: number): number {
     const y = Math.max(-Math.PI / 4, Math.min(Math.PI / 4, yaw));
-    this.rig.rotation.y = y;
-    this.sign.rotation.y = SIGN_FACE - y * 0.6;      // the card keeps roughly facing the typist
+    this.dirty = true;
+    this.deskShadows.rotation.y = this.rig.rotation.y = y;
+    this.signShadow.rotation.y = this.sign.rotation.y = SIGN_FACE - y * 0.6; // keep the card facing the typist
     return y;
   }
 
@@ -776,7 +951,7 @@ export class Typewriter3D {
   /** Screen position (CSS px within the canvas) of the printing point, for the IME window. */
   printPointOnScreen(): { x: number; y: number } {
     this.rig.updateMatrixWorld(true);
-    const v = PRINT_POINT.clone().applyMatrix4(this.rig.matrixWorld).project(this.camera);
+    const v = this.printPoint.clone().applyMatrix4(this.rig.matrixWorld).project(this.camera);
     const r = this.canvas.getBoundingClientRect();
     return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height };
   }
@@ -791,15 +966,20 @@ export class Typewriter3D {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.dirty = true;
     const loop = (now: number) => {
       if (!this.running) return;
+      if (this.tweens.length) this.dirty = true;
       for (const t of [...this.tweens]) {
         if (t.cancelled) { this.tweens.splice(this.tweens.indexOf(t), 1); continue; }
         const k = Math.min(1, (now - t.start) / t.dur);
         t.fn(k);
         if (k >= 1) { this.tweens.splice(this.tweens.indexOf(t), 1); t.done?.(); }
       }
-      this.renderer.render(this.scene, this.camera);
+      if (this.dirty) {
+        this.renderer.render(this.scene, this.camera);
+        this.dirty = false;
+      }
       requestAnimationFrame(loop);
     };
     requestAnimationFrame(loop);

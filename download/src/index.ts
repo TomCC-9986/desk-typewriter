@@ -2,7 +2,7 @@
  * 桌面打字机 download site: one HTML page + installers stored as <=20 MiB static-asset parts (Workers assets cap a
  * file at 25 MiB) and stitched back into one stream per download, with Range support so a broken download can resume. Routes: /  ·  /dl/<build id>  ·  /assets/<file>  ·  /latest.json
  */
-import { BUILDS, DATE, VERSION } from "./releases";
+import { BUILDS, DATE, VERSION, downloadUrl } from "./releases";
 import { page } from "./page";
 
 interface Env { ASSETS: Fetcher }
@@ -54,7 +54,7 @@ function stitch(env: Env, origin: string, parts: [string, number][], offset: num
 function serveBuild(req: Request, env: Env, origin: string, id: string, headers: Record<string, string>): Response {
   const m = MANIFEST[id];
   if (!m) return new Response("还没上传这个文件", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
-  const base: Record<string, string> = { "accept-ranges": "bytes", "content-type": "application/octet-stream", etag: `"${id}-${m.size}"`, ...headers };
+  const base: Record<string, string> = { "accept-ranges": "bytes", "content-type": "application/octet-stream", etag: `"${VERSION}-${id}-${m.size}"`, ...headers };
   if (req.method === "HEAD") return new Response(null, { headers: { ...base, "content-length": String(m.size) } });
   const r = rangeOf(req, m.size);
   if (req.headers.has("range") && !r) return new Response(null, { status: 416, headers: { ...base, "content-range": `bytes */${m.size}` } });
@@ -71,7 +71,7 @@ export default {
       return new Response(page(sizes), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" } });
     }
     if (url.pathname === "/latest.json") {
-      return Response.json({ version: VERSION, date: DATE, builds: BUILDS.map((b) => ({ id: b.id, url: `${url.origin}/dl/${b.id}` })) },
+      return Response.json({ version: VERSION, date: DATE, builds: BUILDS.map((b) => ({ id: b.id, url: `${url.origin}${downloadUrl(b.id)}` })) },
         { headers: { "cache-control": "public, max-age=300", "access-control-allow-origin": "*" } });
     }
     const dl = /^\/dl\/([a-z0-9-]+)$/.exec(url.pathname);
@@ -80,7 +80,7 @@ export default {
       if (!b) return new Response("not found", { status: 404 });
       return serveBuild(req, env, url.origin, b.id, {
         "content-disposition": `attachment; filename="desk-typewriter-${VERSION}-${b.id}${b.key.slice(b.key.lastIndexOf("."))}"; filename*=UTF-8''${encodeURIComponent(b.file)}`,
-        "cache-control": "public, max-age=86400",
+        "cache-control": url.searchParams.get("v") === VERSION ? "public, max-age=86400" : "no-cache",
       });
     }
     if (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/img/")) return env.ASSETS.fetch(req);

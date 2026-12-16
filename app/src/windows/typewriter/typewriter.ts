@@ -1,6 +1,7 @@
 import type { Friend } from "@shared/protocol";
 import { MAX_TEXT } from "@shared/protocol";
 import { charWidth, wrapItems } from "../../lib/layout";
+import { KeycapInput } from "../../lib/keycaps";
 import { TypewriterModel } from "../../lib/typewriter-model";
 import type { SendResult, TypewriterInit, TypewriterUi } from "../../shared/ipc-types";
 import { wait } from "../paper";
@@ -130,6 +131,7 @@ async function typeOne(ch: string): Promise<boolean> {
     await machine.carriageReturn(after.row, 0);
     sfx.thunk();
   }
+  if (!before.row && !before.col) await machine.beginLine();
   const colBefore = after.col - charWidth(ch);
   await machine.strike(ch);
   sfx.key(ch);
@@ -257,12 +259,19 @@ const MINI = 0.2, BOX_W = 860, HEAD = 300, FRAME_H = 680, BOX_H = FRAME_H + HEAD
 let ui: TypewriterUi = { corner: "right", pos: null };
 let open = false;
 
+function clampZoom(zoom: number): number {
+  const max = Math.max(1, Math.min(1.65, innerWidth / 760, innerHeight / 620));
+  return Math.min(max, Math.max(0.7, zoom));
+}
+
 function layoutBox(): void {
   const W = window.innerWidth, H = window.innerHeight;
+  const zoom = clampZoom(ui.zoom ?? 1);
+  box.style.setProperty("--zoom", String(zoom));
   const pos = ui.pos ?? { x: (W - BOX_W) / 2, y: H - FRAME_H };   // ui.pos = top-left of the machine frame
   box.style.setProperty("--x", `${Math.round(Math.min(Math.max(pos.x, -200), W - BOX_W + 200))}px`);
   // the machine (not the canvas) may touch the bottom of the screen
-  box.style.setProperty("--y", `${Math.round(Math.min(Math.max(pos.y, -300), H - FRAME_H + machine.bottomGap()) - HEAD)}px`);
+  box.style.setProperty("--y", `${Math.round(Math.min(Math.max(pos.y, -300), H - FRAME_H + machine.bottomGap() * zoom) - HEAD)}px`);
   // parked: scaled about the bottom centre, sitting in the chosen bottom corner
   const visW = BOX_W * MINI;
   const visLeft = ui.corner === "left" ? MARGIN : W - MARGIN - visW;
@@ -287,6 +296,7 @@ document.addEventListener("mousemove", (e) => {
   if (want !== catching) { catching = want; window.desk.send("typewriter:mouse", !want); }
 });
 
+const keycaps = new KeycapInput();
 let dragging = false;
 box.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
@@ -294,8 +304,16 @@ box.addEventListener("pointerdown", (e) => {
   // clicking a key on the machine types it, like pressing it with a finger
   if (open) {
     const k = machine.keyAt(e.clientX, e.clientY);
-    const ch = k === "space" ? " " : k && k.length === 1 ? k.toLowerCase() : null;
-    if (ch !== null) { enqueue(ch); setTimeout(() => input.focus(), 0); return; }
+    if (k) {
+      const text = keycaps.press(k, layout().col, e.shiftKey);
+      if (k.length > 1 && k !== "space") {
+        machine.hitKey(k, e.clientX, e.clientY);
+        sfx.key(k);
+      }
+      if (text) enqueue(text);
+      setTimeout(() => input.focus(), 0);
+      return;
+    }
   }
   closeMenu();
   if (!inside(hitRect(), e.clientX, e.clientY)) return;
@@ -308,7 +326,7 @@ box.addEventListener("pointerdown", (e) => {
     if (!moved && Math.hypot(dx, dy) < 6) return;
     if (!moved) { moved = true; dragging = true; document.body.classList.add("dragging"); }
     if (open) {
-      ui.pos = { x: r0.left + dx, y: r0.top + HEAD + dy };
+      ui.pos = { x: r0.left + (r0.width - BOX_W) / 2 + dx, y: r0.bottom - FRAME_H + dy };
       layoutBox();
     } else {
       const visW = BOX_W * MINI;
@@ -333,6 +351,19 @@ box.addEventListener("pointerdown", (e) => {
 
 // ---------- turning the machine: right-drag, two-finger swipe / shift+wheel, double right-click resets ----------
 let saveTimer = 0;
+let zoomTimer = 0;
+function setZoom(desired: number): void {
+  ui.zoom = clampZoom(desired);
+  document.body.classList.add("zooming");
+  layoutBox();
+  placeInput();
+  if (menu.classList.contains("on")) placeMenu();
+  clearTimeout(zoomTimer);
+  zoomTimer = window.setTimeout(() => {
+    document.body.classList.remove("zooming");
+    window.desk.send("typewriter:ui", ui);
+  }, 180);
+}
 function setPitch(p: number): void {
   ui.pitch = machine.setPitch(p);
   layoutBox();
@@ -358,7 +389,7 @@ let lastRight = 0;
 box.addEventListener("pointerdown", (e) => {
   if (e.button !== 2 || !open || !inside(hitRect(), e.clientX, e.clientY)) return;
   const now = performance.now();
-  if (now - lastRight < 350) { setYaw(0); setPitch(0); lastRight = 0; return; }
+  if (now - lastRight < 350) { setYaw(0); setPitch(0); setZoom(1); lastRight = 0; return; }
   lastRight = now;
   const sx = e.clientX, sy = e.clientY, y0 = ui.yaw ?? 0, p0 = ui.pitch ?? 0;
   box.setPointerCapture(e.pointerId);
@@ -375,7 +406,8 @@ box.addEventListener("pointerdown", (e) => {
 box.addEventListener("wheel", (e) => {
   if (!open || !inside(hitRect(), e.clientX, e.clientY)) return;
   e.preventDefault();
-  if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) setYaw((ui.yaw ?? 0) + (e.shiftKey ? e.deltaY : e.deltaX) * 0.004);
+  if (e.ctrlKey || e.metaKey) setZoom((ui.zoom ?? 1) * Math.exp(-e.deltaY * 0.004));
+  else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) setYaw((ui.yaw ?? 0) + (e.shiftKey ? e.deltaY : e.deltaX) * 0.004);
   else setPitch((ui.pitch ?? 0) + e.deltaY * 0.003);   // two-finger up/down tilts the view
 }, { passive: false });
 
@@ -420,10 +452,12 @@ function applyInit(init: TypewriterInit): void {
     model = new TypewriterModel(init.draft);
     const l = layout();
     machine.drawPaper(l.rows);
-    machine.setPosition(l.row, l.col);
+    machine.setPosition(l.row, !model.length ? COLS / 2 : l.col);
     updateCounter();
   }
 }
+
+void machine.ready.then(() => { layoutBox(); if (open) placeInput(); });
 
 // parked at app start: render one still frame of the machine for the mini icon
 window.desk.on("typewriter:init", (init: TypewriterInit) => {

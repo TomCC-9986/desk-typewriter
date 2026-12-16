@@ -5,6 +5,8 @@
  * Visitors can type on it with their own keyboard at any time.
  */
 import { MAX_TEXT } from "@shared/protocol";
+import { MODEL_URL, PAPER_URL } from "../src/releases";
+import { KeycapInput } from "../../app/src/lib/keycaps";
 import { charWidth, wrap, wrapItems } from "../../app/src/lib/layout";
 import { addTornEdge, charSpan, COLS as NOTE_COLS, signature } from "../../app/src/windows/paper";
 import { TypewriterModel } from "../../app/src/lib/typewriter-model";
@@ -41,7 +43,7 @@ const loadLabel = () => { loading.dataset.label = tr(`3D 打字机加载中 ${lo
 /** Where the machine stands in each chapter: angles, and its box on screen as fractions of the viewport. */
 interface Pose { yaw: number; pitch: number; cx: number; cy: number; h: number }
 const POSES_WIDE: Pose[] = [
-  { yaw: -0.2, pitch: 0.02, cx: 0.5, cy: 0.69, h: 0.42 },   // hero: under the headline
+  { yaw: -0.36, pitch: 0.105, cx: 0.5, cy: 0.69, h: 0.42 }, // same viewing angle as the desktop model
   { yaw: -0.06, pitch: 0.3, cx: 0.68, cy: 0.56, h: 0.46 },  // 敲下: from above, keys close
   { yaw: 0.28, pitch: 0.0, cx: 0.67, cy: 0.6, h: 0.48 },    // 寄出: the sheet rolls out
   { yaw: -0.5, pitch: 0.06, cx: 0.3, cy: 0.62, h: 0.42 },   // 收到: machine left, note prints on the right
@@ -50,10 +52,11 @@ const POSES_WIDE: Pose[] = [
 ];
 const POSES_NARROW: Pose[] = POSES_WIDE.map((p, i) => ({ ...p, cx: 0.5, cy: i === 3 ? 0.5 : i ? 0.7 : 0.72, h: i === 3 ? 0.24 : i ? 0.3 : 0.28 }));   // ch.3: text sits below on phones
 
+declare const __MODEL_BYTES__: number;
 async function fetchModel(url: string): Promise<string> {
   const r = await fetch(url);
   if (!r.ok || !r.body) throw new Error(`model ${r.status}`);
-  const total = Number(r.headers.get("content-length")) || 1_820_000;
+  const total = Number(r.headers.get("content-length")) || __MODEL_BYTES__;
   const reader = r.body.getReader(); const chunks: Uint8Array[] = []; let got = 0;
   for (;;) {
     const { done, value } = await reader.read(); if (done) break;
@@ -67,13 +70,14 @@ async function fetchModel(url: string): Promise<string> {
 
 async function main(): Promise<void> {
   loadLabel(); addEventListener("langchange", loadLabel);
-  const modelUrl = await fetchModel("/assets/typewriter.glb");
-  const machine = new Typewriter3D(stage.clientWidth, stage.clientHeight, 0, modelUrl);
+  const modelUrl = await fetchModel(MODEL_URL);
+  const machine = new Typewriter3D(stage.clientWidth, stage.clientHeight, 0, modelUrl, PAPER_URL);
   machine.setPixelRatio(Math.min(1.5, devicePixelRatio || 1));
   machine.canvas.classList.add("tw-canvas");
   stage.prepend(machine.canvas);
   machine.showSign(false); machine.studioShadow();
-  await machine.ready;
+  try { await machine.ready; } finally { URL.revokeObjectURL(modelUrl); }
+  machine.setPosition(0, COLS / 2);
   (window as unknown as { __tw: unknown }).__tw = machine;
 
   // ---------------- framing: precompute zoom / lift / shift for every pose at this viewport size
@@ -83,15 +87,17 @@ async function main(): Promise<void> {
   const fit = () => {
     const w = stage.clientWidth, h = stage.clientHeight;
     machine.resize(w, h, 0);
-    poses = w < 820 ? POSES_NARROW : POSES_WIDE;
+    poses = w <= 820 ? POSES_NARROW : POSES_WIDE;
     // hero: the machine lives in the space between the buttons and the bottom of the screen, with air on both sides
-    const cta = document.querySelector<HTMLElement>(".hero-chap .cta");
-    const top = cta ? cta.getBoundingClientRect().bottom - stage.getBoundingClientRect().top + 56 : h * 0.5;
-    const room = Math.max(120, h - 44 - top);
+    const buttons = chapters[0].offsetHeight;
+    // frameTo measures only the housing. Allow for the taller sheet and a second typed line.
+    const gap = Math.min(24, Math.max(0, h - buttons) * 0.08);
+    const heroHeight = Math.min(poses[0].h * h, w * 0.65, Math.max(48, (h - buttons - 2.5 * gap) / 1.23));
+    const top = buttons + gap + heroHeight * 0.23;
     frames = poses.map((p, i) => {
       machine.setYaw(p.yaw); machine.setPitch(p.pitch);
       machine.zoom = 1; machine.lift = 0; machine.shiftX = 0; machine.reframe();
-      if (i === 0) machine.frameTo(p.cx * w, top + Math.min(room, p.h * h) / 2, Math.min(room, p.h * h));
+      if (i === 0) machine.frameTo(p.cx * w, top + heroHeight / 2, heroHeight);
       else machine.frameTo(p.cx * w, p.cy * h, p.h * h);
       return { zoom: machine.zoom, lift: machine.lift, shiftX: machine.shiftX };
     });
@@ -151,6 +157,7 @@ async function main(): Promise<void> {
     const after = layout();
     if (ch === "\n") { sfx.ratchet(); await machine.carriageReturn(after.row, 0); sfx.thunk(); return true; }
     if (after.row > before.row) { sfx.ratchet(); await machine.carriageReturn(after.row, 0); sfx.thunk(); }
+    if (!before.row && !before.col) await machine.beginLine();
     const colBefore = after.col - charWidth(ch);
     await machine.strike(ch);
     sfx.key(ch);
@@ -236,7 +243,9 @@ async function main(): Promise<void> {
   requestAnimationFrame(() => { fit(); document.body.classList.add("tw-ready"); });
   let queued = false;   // one update per frame, however many scroll events arrive
   addEventListener("scroll", () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; apply(); }); } }, { passive: true });
-  new ResizeObserver(() => fit()).observe(stage);
+  const resize = new ResizeObserver(fit);
+  resize.observe(stage);
+  resize.observe(chapters[0]); // language changes and font loading can move the download buttons
 
   // ---------------- keyboard: a hidden textarea at the printing point takes keys and IME text
   const focus = () => { input.focus({ preventScroll: true }); };
@@ -264,6 +273,7 @@ async function main(): Promise<void> {
   }, true);
 
   // ---------------- pointer: click a key to type it; drag to turn the machine
+  const keycaps = new KeycapInput();
   let drag: { x: number; y: number; yaw: number; pitch: number; moved: boolean } | null = null;
   stage.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest("a,button")) return;
@@ -282,8 +292,14 @@ async function main(): Promise<void> {
     const d = drag; drag = null; stage.classList.remove("dragging");
     if (d && !d.moved) {
       const k = machine.keyAt(e.clientX, e.clientY);
-      const ch = k === "space" ? " " : k && k.length === 1 ? k.toLowerCase() : null;
-      if (ch) enqueue(ch);
+      if (k) {
+        const text = keycaps.press(k, layout().col, e.shiftKey);
+        if (k.length > 1 && k !== "space") {
+          machine.hitKey(k, e.clientX, e.clientY);
+          sfx.key(k);
+        }
+        if (text) enqueue(text);
+      }
       focus();
     }
   });
