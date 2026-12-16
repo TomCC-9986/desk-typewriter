@@ -19,7 +19,9 @@ function rangeOf(req: Request, size: number): { offset: number; length: number }
 
 /** Stream bytes [offset, offset+length) of a build by fetching the overlapping parts one after another. */
 function stitch(env: Env, origin: string, parts: [string, number][], offset: number, length: number): ReadableStream {
-  const { readable, writable } = new TransformStream();
+  // Workers derives Content-Length from the stream itself. Count every byte so
+  // a dropped asset or interrupted connection cannot look like a complete file.
+  const { readable, writable } = new FixedLengthStream(length);
   (async () => {
     let pos = 0;
     try {
@@ -56,8 +58,11 @@ function serveBuild(req: Request, env: Env, origin: string, id: string, headers:
   if (!m) return new Response("还没上传这个文件", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
   const base: Record<string, string> = { "accept-ranges": "bytes", "content-type": "application/octet-stream", etag: `"${VERSION}-${id}-${m.size}"`, ...headers };
   if (req.method === "HEAD") return new Response(null, { headers: { ...base, "content-length": String(m.size) } });
-  const r = rangeOf(req, m.size);
-  if (req.headers.has("range") && !r) return new Response(null, { status: 416, headers: { ...base, "content-range": `bytes */${m.size}` } });
+  // Resume only if the existing partial file is from this same release.
+  const validator = req.headers.get("if-range");
+  const resume = req.headers.has("range") && (!validator || validator === base.etag);
+  const r = resume ? rangeOf(req, m.size) : null;
+  if (resume && !r) return new Response(null, { status: 416, headers: { ...base, "content-range": `bytes */${m.size}` } });
   if (r) return new Response(stitch(env, origin, m.parts, r.offset, r.length), { status: 206, headers: { ...base, "content-length": String(r.length), "content-range": `bytes ${r.offset}-${r.offset + r.length - 1}/${m.size}` } });
   return new Response(stitch(env, origin, m.parts, 0, m.size), { headers: { ...base, "content-length": String(m.size) } });
 }
@@ -80,7 +85,7 @@ export default {
       if (!b) return new Response("not found", { status: 404 });
       return serveBuild(req, env, url.origin, b.id, {
         "content-disposition": `attachment; filename="desk-typewriter-${VERSION}-${b.id}${b.key.slice(b.key.lastIndexOf("."))}"; filename*=UTF-8''${encodeURIComponent(b.file)}`,
-        "cache-control": url.searchParams.get("v") === VERSION ? "public, max-age=86400" : "no-cache",
+        "cache-control": url.searchParams.get("v") === VERSION ? "public, max-age=86400, no-transform" : "no-cache, no-transform",
       });
     }
     if (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/img/")) return env.ASSETS.fetch(req);
